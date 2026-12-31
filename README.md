@@ -1,27 +1,38 @@
 # LLM Inference Performance Engineering
 
-Benchmarking and profiling LLM inference using PyTorch, Hugging Face Transformers, and vLLM. The project explores prefill and decode bottlenecks, roofline analysis, GPU memory management, KV caching, and inference engine scalability.
+On an NVIDIA Tesla T4, vLLM and Hugging Face deliver similar throughput up to batch size 8. At batch size 32, vLLM delivers **2.07× the throughput of an optimized manual Hugging Face inference loop**.
+
+This project investigates prefill and decode performance, GPU memory management, roofline analysis, KV caching, and inference engine scalability using controlled benchmarks and operator-level profiling.
 
 ## Results
 
 | Metric | Result |
 |---|---:|
-| vLLM throughput over optimized HF | **2.07×** |
-| vLLM TPOT reduction over optimized HF | **57.1%** |
-| vLLM TTFT reduction over optimized HF | **32.2%** |
-| HF additional peak memory reduction | **63.36%** |
-| LM head operator speedup | **23.5×** |
+| vLLM throughput over optimized manual HF | **2.07×** |
+| vLLM TPOT reduction over optimized manual HF | **57.1%** |
+| HF additional peak allocated memory reduction | **63.36%** |
+| HF TTFT reduction using `logits_to_keep=1` | **9.49%** |
 | vLLM throughput scaling (B1 → B32) | **18.44×** |
 | KV cache internal fragmentation | **0.1562%** |
 
-Engine comparison results are measured at batch size 32, with 512 input tokens and 128 generated tokens.
+Engine comparison results correspond to batch size 32, 512 input tokens, and 128 generated tokens. Speedups represent the tested execution stacks rather than isolated engine optimizations.
+
+### Throughput vs Batch Size
+
+![Throughput Scaling](Performance_Comparison/results/throughput_vs_batch_size.png)
+
+### Decode Latency vs Batch Size
+
+![TPOT Scaling](Performance_Comparison/results/tpot_vs_batch_size.png)
+
+Both plots compare vLLM against the original manual HF batch-scaling baseline. The optimized HF comparison is reported separately in Section 3.
 
 ## Experimental Setup
 
 | Parameter | Configuration |
 |---|---|
 | Model | Qwen2.5-1.5B-Instruct (1.54B parameters) |
-| GPU | NVIDIA Tesla T4 |
+| GPU | NVIDIA Tesla T4 (single GPU) |
 | Precision | FP16 |
 | Architecture | 28 layers, 12 attention heads, 2 KV heads (GQA) |
 | Context lengths | 128, 512, 1024, 2048 |
@@ -46,33 +57,37 @@ Implemented a manual inference loop separating prefill and autoregressive decodi
 | FP16 model weights | 2.875 GiB |
 | KV cache per token | 28 KiB |
 | KV cache at 2048 tokens (B1) | 56 MiB |
-| GQA KV memory reduction over MHA | 83.33% |
-| T4 FP16 peak compute | 65 TFLOPS |
+| GQA KV memory reduction over equivalent MHA | 83.33% |
+| T4 theoretical FP16 Tensor Core peak | 65 TFLOPS |
 | Memory bandwidth | 320 GB/s |
 | Roofline ridge point | 203 FLOPs/byte |
 | Idealized weight-read latency | 9.65 ms |
 
-For a linear layer, weight-only arithmetic intensity scales approximately with batch size during decoding and with batch size × sequence length during prefill.
+For FP16 linear layers, weight-only arithmetic intensity scales approximately with batch size during decoding and batch size × sequence length during prefill.
 
-Single-request decode latency remains nearly constant across context lengths, consistent with weight-bandwidth-dominated execution. Batching increases weight reuse but introduces additional compute, activation memory, and KV cache traffic.
+Roofline analysis predicts memory-bound linear operations at low decode batch sizes. However, measured single-request TPOT (~43 ms) substantially exceeds the idealized weight-read latency (9.65 ms).
+
+At B4, profiled weight multiplications account for approximately 15 ms of GPU operator time, compared with a measured TPOT of approximately 44 ms. Weight reads alone therefore do not explain the observed decode latency.
+
+Kernel launch overhead, CPU dispatch, synchronization, achieved memory bandwidth, and non-matmul operations are potential contributors. Aggregate operator timings cannot directly account for the remaining wall-clock latency; further CPU/GPU timeline analysis is needed.
 
 ### LM Head Optimization
 
-The baseline materializes vocabulary logits for every prompt token during prefill. Autoregressive generation requires only the final token's logits.
+Identified redundant vocabulary projection in the manual inference loop, which materializes logits for every prompt token during prefill.
 
-Using `logits_to_keep=1` removes redundant vocabulary projections without changing the transformer computation or KV cache.
+Evaluated Hugging Face's existing `logits_to_keep=1` option to compute only the final token's logits without changing transformer computation or KV cache contents. This optimization is already available in supported Hugging Face generation implementations.
 
 **Batch size 32, context length 512:**
 
 | Metric | Baseline | Optimized |
 |---|---:|---:|
 | Prefill logits memory | 4748 MiB | 9.27 MiB |
-| Additional peak GPU memory | 5244 MiB | 1921.44 MiB |
+| Additional peak allocated memory | 5244 MiB | 1921.44 MiB |
 | TTFT (ms) | 4614.23 | 4176.31 |
 | TPOT (ms) | 120.85 | 121.14 |
 | Throughput (tok/s) | 205.30 | 209.34 |
 
-512× smaller logits tensor, 63.36% lower additional peak allocation, and 9.49% lower TTFT. Decode latency and KV cache size remain approximately unchanged.
+The optimization produces a 512× smaller logits tensor, 63.36% lower additional peak allocated memory, and 9.49% lower TTFT. Decode latency and KV cache size remain approximately unchanged.
 
 ### Operator Profiling
 
@@ -88,7 +103,11 @@ Used PyTorch Profiler to inspect CPU/CUDA execution, operator shapes, memory all
 
 The projection's weight-only arithmetic intensity decreases from approximately 2048 to 4 FLOPs/byte, shifting its predicted roofline regime from compute-bound toward memory-bound.
 
-Dynamic KV cache concatenation was also identified as a potential source of redundant memory traffic during decoding.
+Despite a 23.5× operator-level speedup at B4, end-to-end throughput improves by only 1.97% at B32 because decoding dominates the workload.
+
+Prefill accounts for approximately 23% of baseline B32 execution time. Amdahl's Law predicts an overall speedup of approximately 1.022× from the measured prefill improvement, close to the observed 1.020×.
+
+Profiling also identified dynamic KV cache concatenation as a potential source of redundant memory traffic during decoding.
 
 ## 2. vLLM Benchmarking
 
@@ -116,7 +135,9 @@ Batch size 1, 128 generated tokens.
 | 1024 | 322.54 | 308.82 | 42.92 | 42.13 |
 | 2048 | 889.91 | 905.43 | 43.23 | 42.21 |
 
-Prefill latency increases with context length, while TPOT varies by less than 1.3% for both engines. vLLM provides only marginal single-request throughput improvements in this configuration.
+Prefill latency increases with context length, while TPOT varies by less than 1.3% for both engines.
+
+vLLM provides marginal single-request throughput improvements in this configuration. Similar decode latency does not establish that both engines share the same bottleneck.
 
 ### Batch Scaling
 
@@ -131,13 +152,13 @@ Context length 512, 128 generated tokens.
 | 16 | 183.29 | 276.34 | 1.51× | 50.41% | 73.52% |
 | 32 | 205.61 | 433.27 | 2.11× | 28.27% | 57.64% |
 
-Scaling efficiency is calculated as throughput(B) / (B × throughput(1)).
+Scaling efficiency = throughput(B) / (B × throughput(1)).
 
 From B1 to B32, HF TPOT increases by 178.5%, compared with 23.8% for vLLM. The performance gap becomes substantial beyond batch size 8.
 
 ## 3. HF vs Optimized HF vs vLLM
 
-Compared vLLM against both HF configurations to account for redundant LM head computation in the original baseline.
+Compared vLLM against both manual HF configurations to account for redundant LM head computation in the original baseline.
 
 | Batch | Engine | TTFT (ms) | TPOT (ms) | Throughput (tok/s) |
 |---:|---|---:|---:|---:|
@@ -148,11 +169,31 @@ Compared vLLM against both HF configurations to account for redundant LM head co
 | 32 | HF Optimized | 4176.31 | 121.14 | 209.34 |
 | 32 | vLLM | **2833.78** | **51.97** | **433.27** |
 
-At B32, vLLM retains a **2.07× throughput advantage and 2.33× TPOT speedup** over optimized HF.
+At B32, vLLM achieves a **2.07× throughput advantage and 2.33× TPOT speedup** over optimized manual HF.
 
-The LM head optimization reduces prefill latency but improves overall throughput by only 1.97%, since decoding dominates this workload (Amdahl's Law).
+### TTFT Interpretation
 
-Block-based KV updates, attention execution, kernel efficiency, and scheduling are potential contributors to the remaining performance gap. Their individual effects have not yet been isolated.
+HF reports batch-level TTFT, whereas vLLM reports mean request-level TTFT. The table uses medians across measured runs.
+
+At B32, vLLM's mean request TTFT is 2.83 s compared with HF's batch TTFT of 4.18 s. This represents a 32.15% reduction in the reported statistic, not an equivalent improvement in tail latency.
+
+Token-budget-constrained scheduling allows some requests to receive their first token earlier than others. Request-level latency distributions and pooled p95/p99 measurements are needed to evaluate serving latency more comprehensively.
+
+### Performance Attribution
+
+The measured speedup is an execution-stack comparison, not an isolated measurement of PagedAttention or continuous batching.
+
+Potential contributors include:
+
+- Block-based KV updates versus dynamic tensor concatenation.
+- Differences in attention backends and kernel implementations.
+- Request scheduling and execution orchestration.
+- CPU dispatch and synchronization overhead.
+- Differences in PyTorch versions.
+
+vLLM's Triton attention backend is confirmed. HF's attention backend across benchmark configurations requires further verification.
+
+Controlled ablations are needed to quantify the individual contributions.
 
 ## 4. KV Cache and Memory Management
 
@@ -188,34 +229,39 @@ Fragmentation experiments across block boundaries show a sawtooth pattern, with 
 
 | Metric | B1 | B32 |
 |---|---:|---:|
-| HF additional peak allocated memory | 164.13 MiB | 5244 MiB |
+| HF additional peak allocated memory (baseline) | 164.13 MiB | 5244 MiB |
 | vLLM device memory (NVML) | 12.52 GiB | 12.52 GiB |
 | vLLM additional observed device memory | 0 MiB | 0 MiB |
 | Theoretical KV pool occupancy | 0.2201% | 7.0423% |
 
-HF's DynamicCache grows through tensor concatenation. vLLM assigns and releases blocks from a managed pool, avoiding repeated copies of the existing cache during growth.
+HF's tested DynamicCache implementation grows through tensor concatenation. vLLM assigns and releases blocks from a managed pool, avoiding repeated copies of the existing cache during growth.
 
-Runtime monitoring captured stepwise KV block allocation, staged request admission, and waiting requests at B32, where the aggregate prompt length exceeds the configured 8192-token scheduling budget. No preemptions were observed.
+Runtime monitoring captured stepwise KV block allocation and staged request admission at B32, where 16,384 aggregate prompt tokens exceed the configured 8192-token scheduling budget. No preemptions were observed.
 
-Paged KV management does not reduce the logical KV payload. Its benefits lie in allocation flexibility, cache reuse, and reduced copying. Device memory reservation remains distinct from logical cache utilization.
+Paged KV management does not reduce the logical KV payload. Its benefits lie in allocation flexibility, cache reuse, and reduced copying.
+
+Stable NVML memory usage indicates that the tested workloads fit within existing device memory reservations; it does not imply the absence of internal tensor allocations.
 
 ## Limitations
 
+- HF uses a manual inference loop rather than the fully optimized `generate()` execution path.
 - HF and vLLM use different PyTorch versions and timing boundaries.
 - HF uses synchronized prefill/decode intervals; vLLM uses engine-level request timing and generation-call wall-clock throughput.
+- HF batch TTFT and vLLM mean request TTFT are not strictly equivalent latency statistics.
 - HF memory is measured through the PyTorch allocator, while vLLM uses NVML. Absolute memory consumption is not directly comparable.
 - NVML sampling may miss transient memory changes.
-- Roofline analysis predicts bottlenecks; hardware-counter measurements are needed to confirm them.
-- Current experiments use simultaneous offline batches, not asynchronous serving workloads.
+- Roofline predictions have not been validated using hardware performance counters.
+- Attention backend, KV cache, scheduling, and CPU overhead contributions have not been isolated.
+- Current experiments use simultaneous offline batches rather than asynchronous serving workloads.
 
-Results are specific to the tested model, GPU, backend, and workload.
+Results are specific to the tested model, GPU, software stack, and workload.
 
 ## Repository Structure
 
 ```text
 llm-inference-performance-engineering/
 ├── HuggingFace_Baseline/
-│   ├── HuggingFace_Baseline.ipynb
+│   ├── scripts/
 │   └── results/
 ├── vLLM_Benchmarking/
 │   ├── vLLM_Benchmarking.ipynb
@@ -226,27 +272,36 @@ llm-inference-performance-engineering/
 └── README.md
 ```
 
-Notebooks contain benchmark implementations, profiling traces and summaries, visualizations, and analysis. CSV files contain exported benchmark results.
+Notebooks contain benchmark implementations, profiler outputs, visualizations, and analysis. CSV files contain exported benchmark results.
+
+## How to Run
+
+The experiments were conducted on Kaggle using a single NVIDIA Tesla T4 with 16 GB nominal GPU memory. A comparable CUDA-capable GPU with sufficient memory and compatible software dependencies can also be used, although performance results will differ.
+
+Run the notebooks in the following order:
+
+1. [HuggingFace_Baseline.ipynb](HuggingFace_Baseline/scripts/huggingface-baseline.ipynb) — baseline inference, roofline analysis, context/batch scaling, LM head optimization, and profiling.
+2. [vLLM_Benchmarking.ipynb](vLLM_Benchmarking/vllm-implementation.ipynb) — engine benchmarking, KV cache allocation, fragmentation, and runtime monitoring.
+3. [Performance_Comparison.ipynb](Performance_Comparison/comparision.ipynb) — comparative analysis using exported benchmark CSVs.
+
+Run the HF and vLLM notebooks in separate GPU environments to avoid dependency conflicts. Restart the vLLM notebook kernel after dependency installation if PyTorch is replaced.
+
+Export the benchmark CSVs into their respective `results/` directories before running the comparison notebook.
+
+The comparison notebook can also be executed directly using the existing CSV files without GPU access.
 
 ## Roadmap
 
 - [x] HF baseline, roofline analysis, and operator profiling
-- [x] LM head optimization
+- [x] LM head optimization evaluation
 - [x] vLLM context and batch scaling
 - [x] KV block allocation and runtime occupancy analysis
 - [x] Comparative inference engine benchmarking
-- [ ] Continuous batching and concurrent serving
+- [ ] Continuous batching, concurrent serving, and tail latency analysis
 - [ ] Prefix caching and cache reuse
 - [ ] Scheduler and chunked prefill experiments
-- [ ] Cross-layer profiling and bottleneck investigation
+- [ ] CPU/GPU timeline and hardware-counter analysis
+- [ ] Attention backend and DynamicCache vs StaticCache ablations
+- [ ] Synchronization overhead and optimized HF generation comparison
 - [ ] vLLM source-level investigation
 - [ ] Performance regression testing
-
-## References
-
-- [JAX Scaling Book](https://jax-ml.github.io/scaling-book/)
-- [Baseten Inference Handbook](https://www.baseten.co/inference-handbook/)
-- [Anatomy of vLLM](https://vllm.ai/blog/2025-09-05-anatomy-of-vllm)
-- [PagedAttention Paper](https://arxiv.org/abs/2309.06180)
-- [vLLM Documentation](https://docs.vllm.ai/)
-- [PyTorch Profiler](https://docs.pytorch.org/docs/stable/profiler.html)
