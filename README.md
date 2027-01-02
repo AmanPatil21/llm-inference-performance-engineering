@@ -2,16 +2,17 @@
 
 An experimental study of LLM inference performance, memory management, and online serving using PyTorch, Hugging Face Transformers, and vLLM.
 
-The project investigates how inference engines behave under different context lengths, batch sizes, concurrency levels, and request arrival rates, with a focus on understanding performance bottlenecks and throughput–latency trade-offs.
+The project investigates performance bottlenecks, throughput–latency trade-offs, KV cache management, and SLO-aware serving under different workloads.
 
 ## Key Results
 
-- **2.07× higher throughput** and **57.1% lower TPOT** with vLLM compared to an optimized Hugging Face baseline at batch size 32.
-- **63.36% reduction in additional peak allocated GPU memory** by avoiding unnecessary prefill logits at batch size 32.
+- **2.07× higher throughput and 57.1% lower TPOT** with vLLM compared to an optimized Hugging Face baseline at batch size 32.
+- **63.36% reduction in additional peak allocated GPU memory** by eliminating unnecessary prefill logits at batch size 32.
 - **19.24× throughput scaling** from concurrency 1 to 32 using vLLM online serving.
 - Benchmarked **2,304 online inference requests across 13 workload configurations**.
-- Identified an operating point delivering **100% observed SLO attainment at 2 requests/sec**.
-- Measured peak aggregate serving throughput of **656.19 tokens/sec**, with significant latency degradation under high load.
+- Achieved **100% observed SLO attainment (TTFT ≤ 1 s, TPOT ≤ 60 ms)** at an offered load of 2 requests/sec.
+- Identified different latency constraints under concurrency-controlled and arrival-rate-controlled workloads: **TTFT degradation under high closed-loop concurrency and TPOT degradation under increasing open-loop traffic**.
+- Measured maximum aggregate output throughput of **656.19 tokens/sec**, with significant latency degradation under overload.
 
 ## Experimental Setup
 
@@ -19,7 +20,7 @@ The project investigates how inference engines behave under different context le
 |---|---|
 | Model | Qwen2.5-1.5B-Instruct |
 | Parameters | 1.54B |
-| GPU | NVIDIA Tesla T4 (16 GB) |
+| GPU | NVIDIA Tesla T4 |
 | Precision | FP16 |
 | Inference engines | Hugging Face Transformers, vLLM |
 | Attention | Hugging Face SDPA, vLLM Triton Attention |
@@ -37,16 +38,14 @@ Established a baseline using manual autoregressive generation with KV caching to
 ### Performance Modeling
 
 - Estimated model weight memory, KV cache growth, and arithmetic intensity.
-- Analyzed compute-bound prefill and memory-bandwidth constraints during decoding.
+- Analyzed compute and memory-bandwidth constraints using roofline modeling.
 - Estimated an idealized weight-read latency of 9.65 ms on the T4, compared with approximately 43 ms measured TPOT at batch size 1.
 
 The difference highlights the limitations of weight-only performance models, which exclude kernel execution inefficiencies, activation traffic, attention, and host-side overhead.
 
 ### Prefill Optimization
 
-Standard causal language model forward passes can compute vocabulary logits for every input token, although autoregressive generation requires only the final token's logits during prefill.
-
-Evaluated the existing Hugging Face `logits_to_keep=1` option to eliminate unnecessary LM head computation.
+Autoregressive generation requires only the final input token's vocabulary logits during prefill. Evaluated the existing Hugging Face `logits_to_keep=1` option to eliminate unnecessary LM head computation.
 
 Results at batch size 32 and input length 512:
 
@@ -57,7 +56,7 @@ Results at batch size 32 and input length 512:
 | Additional peak allocated memory | 5244 MiB | 1921.44 MiB |
 | Output throughput | 205.30 tok/s | 209.34 tok/s |
 
-PyTorch profiling at batch size 4 showed a **23.52× reduction in LM head self GPU execution time**.
+PyTorch profiling at batch size 4 showed that LM head self GPU execution time decreased by a factor of 23.52×.
 
 The optimization primarily reduces prefill computation and memory consumption without changing KV cache capacity or substantially improving decode latency.
 
@@ -121,11 +120,11 @@ Metrics:
 - Throughput: Completed requests or generated tokens per second.
 - Goodput: Requests satisfying both latency SLOs per second.
 
-Experimental SLOs: TTFT ≤ 1000 ms and TPOT ≤ 60 ms.
+Experimental SLOs: **TTFT ≤ 1000 ms and TPOT ≤ 60 ms.**
 
 ### Closed-Loop Concurrency Scaling
 
-Evaluated six concurrency levels with 128 requests per configuration.
+Evaluated six concurrency levels with 128 requests per configuration. The client maintains a bounded number of outstanding requests and submits new requests as previous requests complete.
 
 | Concurrency | Output tok/s | P95 TTFT (ms) | P95 TPOT (ms) | SLO Attainment |
 |---:|---:|---:|---:|---:|
@@ -140,9 +139,9 @@ Evaluated six concurrency levels with 128 requests per configuration.
 
 ![Concurrency Goodput](Continuous_Batching/results/plots/concurrency_goodput.png)
 
-Concurrency 32 achieves 19.24× aggregate throughput scaling but violates the latency SLOs for every measured request.
+Concurrency 32 achieves 19.24× aggregate throughput scaling, but no measured request satisfies both latency SLOs.
 
-Concurrency 8 delivers the highest measured closed-loop goodput while maintaining 100% SLO attainment.
+Concurrency 8 delivers the highest measured uniform closed-loop goodput while maintaining 100% SLO attainment.
 
 ### Heterogeneous Workloads
 
@@ -155,7 +154,7 @@ Compared fixed-length requests against variable-length requests at concurrency 8
 | 32 | Uniform | 1406.81 | 3083.52 | 0% |
 | 32 | Heterogeneous | 789.82 | 3569.85 | 22.66% |
 
-Variable-length workloads reduced mean TTFT by 61.89% at concurrency 8 and 43.86% at concurrency 32.
+Variable-length workloads exhibited 61.90% lower mean TTFT at concurrency 8 and 43.86% lower mean TTFT at concurrency 32.
 
 However, at concurrency 32, P95 TTFT increased by 15.77%, demonstrating that improvements in average latency do not necessarily translate into improvements in tail latency.
 
@@ -164,6 +163,8 @@ Both workloads use continuous batching and have slightly different total token c
 ### Open-Loop Traffic Saturation
 
 Evaluated Poisson request arrivals without a client-side concurrency limit, using 256 requests per configuration.
+
+Unlike closed-loop workloads, requests arrive independently of previous request completions, allowing outstanding requests to accumulate under increasing load.
 
 | Offered Rate (req/s) | Output tok/s | Goodput (req/s) | SLO Attainment |
 |---:|---:|---:|---:|
@@ -177,14 +178,34 @@ Evaluated Poisson request arrivals without a client-side concurrency limit, usin
 
 ![SLO Attainment](Continuous_Batching/results/plots/request_rate_slo_attainment.png)
 
-Key observations:
+An offered load of 2 requests/sec delivers the highest measured open-loop goodput. At 8 requests/sec, mean end-to-end latency reaches 31.52 seconds. All requests complete, but none satisfy both latency SLOs.
 
-- 2 requests/sec delivers the highest measured open-loop goodput.
-- At 4 requests/sec, decode latency becomes the dominant observed SLO constraint.
-- At 8 requests/sec, mean end-to-end latency reaches 31.52 seconds, despite achieving the highest aggregate throughput.
-- All requests complete, but none satisfy the latency SLOs at the highest offered load.
+### Which Latency Constraint Breaks First?
 
-These results illustrate the importance of SLO-aware capacity planning, admission control, and load balancing rather than maximizing raw throughput alone.
+Closed-loop and open-loop workloads exhibit different dominant latency constraints as load increases.
+
+| Metric | Closed-Loop C=16 | Open-Loop 4 req/s |
+|---|---:|---:|
+| Measured requests | 128 | 256 |
+| Output throughput (tok/s) | 279.55 | 472.26 |
+| Mean TTFT (ms) | 935.75 | 313.40 |
+| P95 TTFT (ms) | 1448.36 | 546.90 |
+| Mean TPOT (ms) | 50.25 | 67.23 |
+| P95 TPOT (ms) | 55.53 | 77.51 |
+| TTFT attainment (≤ 1 s) | 46.88% | 100% |
+| TPOT attainment (≤ 60 ms) | 99.22% | 15.23% |
+| Combined SLO attainment | 46.09% | 15.23% |
+| Dominant SLO constraint | TTFT | TPOT |
+
+**Closed-loop concurrency 16:** 127 of 128 requests satisfy the TPOT target, but only 60 satisfy the TTFT target. Time to first token becomes the primary SLO constraint.
+
+**Open-loop 4 requests/sec:** All 256 requests satisfy the TTFT target, but only 39 satisfy the TPOT target. Decode latency becomes the primary SLO constraint.
+
+Individual SLO attainment was calculated from detailed per-request benchmark results and cross-checked against the official vLLM goodput metrics.
+
+These findings demonstrate that different traffic submission patterns can exhibit different latency constraints. SLO-aware capacity planning must therefore account for TTFT and TPOT independently rather than maximizing aggregate throughput alone.
+
+Further scheduler and GPU profiling is required to isolate the underlying causes of these latency differences.
 
 ## Repository Structure
 
@@ -226,6 +247,7 @@ The online serving experiments use vLLM 0.36.0 and the official benchmarking CLI
 
 - Experiments use a single T4 GPU and a 1.5B parameter model.
 - Online serving results use synthetic workloads and one measured run per configuration.
+- No controlled comparison against static batching was performed. The results characterize vLLM's behavior under load rather than isolate the performance contribution of continuous batching.
 - CUDA Graphs, quantization, and distributed inference are not evaluated.
 - Hugging Face and vLLM use different execution paths, software environments, and timing boundaries.
 - PyTorch allocator measurements and NVML device-level memory measurements are not directly comparable.
